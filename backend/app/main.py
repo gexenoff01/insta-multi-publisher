@@ -1,5 +1,6 @@
 import secrets
 import hmac
+from html import escape
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -27,6 +28,8 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(title=settings.app_name, version="0.3.1", lifespan=lifespan)
+from .review_demo import router as review_demo_router
+app.include_router(review_demo_router)
 if settings.allowed_origins:
     app.add_middleware(
         CORSMiddleware,
@@ -176,7 +179,16 @@ def auth_callback(
                 "access_token": user_token,
             })
             instagram_accounts = []
+            page_rows = []
             for page in pages_data.get("data", []):
+                linked_ig = page.get("instagram_business_account") or {}
+                page_rows.append(
+                    "<li><strong>" + escape(str(page.get("name") or "Facebook Page")) +
+                    "</strong><br>Page ID: " + escape(str(page.get("id") or "—")) +
+                    (("<br>Instagram: @" + escape(str(linked_ig.get("username") or linked_ig.get("id"))))
+                     if linked_ig else "<br><span>Instagram professional account not shared or not linked</span>") +
+                    "</li>"
+                )
                 ig = page.get("instagram_business_account")
                 page_token = page.get("access_token")
                 if ig and ig.get("id") and page_token:
@@ -186,8 +198,11 @@ def auth_callback(
                         "access_token": page_token,
                     })
             if not instagram_accounts:
+                page_list = "<ul>" + "".join(page_rows) + "</ul>" if page_rows else "<p>No Pages were returned by Meta.</p>"
                 response = HTMLResponse(
-                    "<html><body><h2>Login succeeded, but no Instagram accounts were shared.</h2><p>In Meta Business Login configuration, include the required Instagram account as an asset, then try again.</p></body></html>",
+                    "<html><body><h2>Facebook Login successful</h2><p>Meta returned the following Pages through pages_show_list:</p>" +
+                    page_list +
+                    "<p>No linked Instagram professional account was shared in this login. Check the Page-to-Instagram connection and selected assets in the Meta configuration.</p></body></html>",
                     status_code=200,
                     headers=response_headers,
                 )
@@ -217,8 +232,11 @@ def auth_callback(
                     db.close()
 
                 count = len([x for x in instagram_accounts if x.get("id")])
+                page_list = "<ul>" + "".join(page_rows) + "</ul>" if page_rows else "<p>No Pages were returned by Meta.</p>"
                 response = HTMLResponse(
-                    f"<html><body><h2>Instagram accounts connected</h2><p>Connected {count} Instagram professional account(s).</p><p>You can return to Insta Multi Publisher.</p></body></html>",
+                    "<html><body><h2>Facebook Login successful</h2><p>Meta returned the following Pages through pages_show_list:</p>" +
+                    page_list +
+                    f"<p>Instagram professional accounts discovered: {count}.</p><p>You can return to Insta Multi Publisher.</p></body></html>",
                     status_code=200,
                     headers=response_headers,
                 )

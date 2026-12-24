@@ -1,24 +1,31 @@
 import secrets
 import hmac
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import select
 
 from .config import settings
-from .db import Base, engine
+from .db import Base, engine, SessionLocal
+from .models import InstagramAccount
 from . import models  # noqa: F401
 
 STATE_COOKIE = "insta_oauth_state"
+GRAPH_API_VERSION = "v25.0"
+GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     yield
 
-app = FastAPI(title=settings.app_name, version="0.2.1", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
 if settings.allowed_origins:
     app.add_middleware(
         CORSMiddleware,
@@ -28,9 +35,28 @@ if settings.allowed_origins:
         allow_headers=["*"],
     )
 
+def token_cipher() -> Fernet:
+    if not settings.token_encryption_key:
+        raise RuntimeError("TOKEN_ENCRYPTION_KEY is not configured")
+    try:
+        return Fernet(settings.token_encryption_key.encode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("TOKEN_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
+def encrypt_token(token: str) -> str:
+    return token_cipher().encrypt(token.encode("utf-8")).decode("utf-8")
+
+def graph_get(path: str, params: dict):
+    response = httpx.get(f"{GRAPH_BASE}/{path.lstrip('/')}", params=params, timeout=30.0)
+    response.raise_for_status()
+    data = response.json()
+    if "error" in data:
+        raise RuntimeError(data["error"].get("message", "Meta Graph API error"))
+    return data
+
 @app.get("/")
 def root():
-    return {"name": settings.app_name, "status": "running", "version": "0.2.1"}
+    return {"name": settings.app_name, "status": "running", "version": "0.3.0"}
 
 @app.get("/health")
 def health():
@@ -91,7 +117,7 @@ def auth_callback(
 
     if error:
         response = HTMLResponse(
-            "<html><body><h2>Instagram connection not completed</h2><p>Authorization was cancelled or denied.</p></body></html>",
+            "<html><body><h2>Instagram connection not completed</h2><p>Authorization was cancelled or denied in Meta.</p></body></html>",
             status_code=400,
             headers=response_headers,
         )
@@ -103,30 +129,125 @@ def auth_callback(
         )
     elif not code:
         response = HTMLResponse(
-            "<html><body><h2>Authorization code missing</h2><p>Start the connection again from the app.</p></body></html>",
+            "<html><body><h2>Authorization code missing</h2><p>Start the connection again.</p></body></html>",
             status_code=400,
             headers=response_headers,
         )
-    else:
+    elif not settings.meta_app_secret or not settings.token_encryption_key:
         response = HTMLResponse(
-            "<html><body><h2>Meta authorization received</h2><p>The secure code exchange and account connection are the next backend step. No account has been connected yet.</p></body></html>",
-            status_code=200,
+            "<html><body><h2>Server setup incomplete</h2><p>Meta secret or token encryption key is not configured.</p></body></html>",
+            status_code=503,
             headers=response_headers,
         )
+    else:
+        try:
+            # Facebook Login for Business returns an authorization code that is
+            # exchanged server-side. The app secret never leaves this backend.
+            token_data = graph_get("oauth/access_token", {
+                "client_id": settings.meta_app_id,
+                "client_secret": settings.meta_app_secret,
+                "redirect_uri": settings.meta_redirect_uri,
+                "code": code,
+            })
+            user_token = token_data["access_token"]
+            pages_data = graph_get("me/accounts", {
+                "fields": "id,name,access_token,tasks,instagram_business_account{id,username}",
+                "access_token": user_token,
+            })
+
+            saved_count = 0
+            db = SessionLocal()
+            try:
+                for page in pages_data.get("data", []):
+                    ig = page.get("instagram_business_account")
+                    page_token = page.get("access_token")
+                    if not ig or not page_token or not ig.get("id"):
+                        continue
+                    account = db.scalar(
+                        select(InstagramAccount).where(InstagramAccount.ig_user_id == str(ig["id"]))
+                    )
+                    if account is None:
+                        account = InstagramAccount(
+                            ig_user_id=str(ig["id"]),
+                            username=ig.get("username", ""),
+                            account_type="professional",
+                        )
+                        db.add(account)
+                    account.username = ig.get("username", account.username)
+                    account.encrypted_access_token = encrypt_token(page_token)
+                    expires_in = token_data.get("expires_in")
+                    account.token_expires_at = (
+                        datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
+                        if expires_in else None
+                    )
+                    saved_count += 1
+                db.commit()
+            finally:
+                db.close()
+
+            if saved_count:
+                message = f"Successfully connected {saved_count} Instagram professional account(s)."
+                response = HTMLResponse(
+                    f"<html><body><h2>Instagram accounts connected</h2><p>{message}</p><p>You can return to Insta Multi Publisher.</p></body></html>",
+                    status_code=200,
+                    headers=response_headers,
+                )
+            else:
+                response = HTMLResponse(
+                    "<html><body><h2>Facebook login succeeded, but no Instagram account was found.</h2><p>Check that a Creator or Business Instagram account is linked to a Facebook Page and that the login configuration grants the required Page and Instagram assets.</p></body></html>",
+                    status_code=200,
+                    headers=response_headers,
+                )
+        except (httpx.HTTPError, KeyError, ValueError, RuntimeError) as exc:
+            # Do not return tokens, app secrets, or raw provider payloads to the browser.
+            response = HTMLResponse(
+                "<html><body><h2>Instagram connection failed</h2><p>Meta token exchange or account lookup failed. Check the Render service logs and Meta permissions, then start a new login.</p></body></html>",
+                status_code=502,
+                headers=response_headers,
+            )
 
     response.delete_cookie(STATE_COOKIE, path="/auth/callback")
     return response
 
+@app.get("/api/accounts")
+def list_accounts():
+    db = SessionLocal()
+    try:
+        accounts = db.scalars(select(InstagramAccount).order_by(InstagramAccount.id)).all()
+        return {
+            "accounts": [
+                {
+                    "id": account.id,
+                    "instagram_user_id": account.ig_user_id,
+                    "username": account.username,
+                    "account_type": account.account_type,
+                    "connected": bool(account.encrypted_access_token),
+                }
+                for account in accounts
+            ]
+        }
+    finally:
+        db.close()
+
 @app.get("/config-check")
 def config_check():
+    encryption_key_valid = False
+    if settings.token_encryption_key:
+        try:
+            token_cipher()
+            encryption_key_valid = True
+        except RuntimeError:
+            encryption_key_valid = False
     return {
         "meta_app_id_configured": bool(settings.meta_app_id),
         "meta_config_id_configured": bool(settings.meta_config_id),
         "meta_app_secret_configured": bool(settings.meta_app_secret),
         "meta_redirect_uri_configured": bool(settings.meta_redirect_uri),
-        "token_encryption_key_configured": bool(settings.token_encryption_key),
+        "token_encryption_key_configured": encryption_key_valid,
         "login_url_enabled": bool(settings.meta_app_id and settings.meta_config_id and settings.meta_redirect_uri),
-        "oauth_code_exchange_enabled": False,
+        "oauth_code_exchange_enabled": bool(settings.meta_app_id and settings.meta_app_secret and settings.meta_redirect_uri and encryption_key_valid),
+        "account_listing_enabled": True,
         "publishing_enabled": False,
-        "note": "Login redirect and one-time browser state validation are implemented; code exchange, token storage, and publishing are not enabled yet.",
+        "note": "OAuth code exchange, Page-linked Instagram account discovery, and encrypted Page-token storage are implemented. Publishing is not implemented yet.",
     }
+}

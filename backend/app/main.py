@@ -1,11 +1,11 @@
 import secrets
 import hmac
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -17,15 +17,16 @@ from .models import InstagramAccount
 from . import models  # noqa: F401
 
 STATE_COOKIE = "insta_oauth_state"
-GRAPH_API_VERSION = "v25.0"
+GRAPH_API_VERSION = "v27.0"
 GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+REQUIRED_PERMISSIONS = {"instagram_basic", "instagram_content_publish"}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     yield
 
-app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.3.1", lifespan=lifespan)
 if settings.allowed_origins:
     app.add_middleware(
         CORSMiddleware,
@@ -50,13 +51,13 @@ def graph_get(path: str, params: dict):
     response = httpx.get(f"{GRAPH_BASE}/{path.lstrip('/')}", params=params, timeout=30.0)
     response.raise_for_status()
     data = response.json()
-    if "error" in data:
-        raise RuntimeError(data["error"].get("message", "Meta Graph API error"))
+    if not isinstance(data, dict) or "error" in data:
+        raise RuntimeError("Meta Graph API returned an error")
     return data
 
 @app.get("/")
 def root():
-    return {"name": settings.app_name, "status": "running", "version": "0.3.0"}
+    return {"name": settings.app_name, "status": "running", "version": "0.3.1"}
 
 @app.get("/health")
 def health():
@@ -141,67 +142,77 @@ def auth_callback(
         )
     else:
         try:
-            # Facebook Login for Business returns an authorization code that is
-            # exchanged server-side. The app secret never leaves this backend.
+            # Unified Login exchanges the code for a business-integration
+            # system-user token. Do not use the classic /me/accounts Page flow.
             token_data = graph_get("oauth/access_token", {
                 "client_id": settings.meta_app_id,
                 "client_secret": settings.meta_app_secret,
                 "redirect_uri": settings.meta_redirect_uri,
                 "code": code,
             })
-            user_token = token_data["access_token"]
-            pages_data = graph_get("me/accounts", {
-                "fields": "id,name,access_token,tasks,instagram_business_account{id,username}",
-                "access_token": user_token,
+            system_user_token = token_data["access_token"]
+
+            permissions_data = graph_get("me/permissions", {
+                "access_token": system_user_token,
             })
+            granted = {
+                item.get("permission")
+                for item in permissions_data.get("data", [])
+                if item.get("status") == "granted"
+            }
+            missing_permissions = REQUIRED_PERMISSIONS - granted
+            if missing_permissions:
+                raise RuntimeError("Required Instagram permissions were not granted")
 
-            saved_count = 0
-            db = SessionLocal()
-            try:
-                for page in pages_data.get("data", []):
-                    ig = page.get("instagram_business_account")
-                    page_token = page.get("access_token")
-                    if not ig or not page_token or not ig.get("id"):
-                        continue
-                    account = db.scalar(
-                        select(InstagramAccount).where(InstagramAccount.ig_user_id == str(ig["id"]))
-                    )
-                    if account is None:
-                        account = InstagramAccount(
-                            ig_user_id=str(ig["id"]),
-                            username=ig.get("username", ""),
-                            account_type="professional",
-                        )
-                        db.add(account)
-                    account.username = ig.get("username", account.username)
-                    account.encrypted_access_token = encrypt_token(page_token)
-                    expires_in = token_data.get("expires_in")
-                    account.token_expires_at = (
-                        datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
-                        if expires_in else None
-                    )
-                    saved_count += 1
-                db.commit()
-            finally:
-                db.close()
-
-            if saved_count:
-                message = f"Successfully connected {saved_count} Instagram professional account(s)."
+            accounts_data = graph_get("me/assigned_instagram_accounts", {
+                "fields": "id,username",
+                "access_token": system_user_token,
+            })
+            instagram_accounts = accounts_data.get("data", [])
+            if not instagram_accounts:
                 response = HTMLResponse(
-                    f"<html><body><h2>Instagram accounts connected</h2><p>{message}</p><p>You can return to Insta Multi Publisher.</p></body></html>",
+                    "<html><body><h2>Login succeeded, but no Instagram accounts were shared.</h2><p>In Meta Business Login configuration, include the required Instagram account as an asset, then try again.</p></body></html>",
                     status_code=200,
                     headers=response_headers,
                 )
             else:
+                encrypted = encrypt_token(system_user_token)
+                db = SessionLocal()
+                try:
+                    for ig in instagram_accounts:
+                        if not ig.get("id"):
+                            continue
+                        account = db.scalar(
+                            select(InstagramAccount).where(
+                                InstagramAccount.ig_user_id == str(ig["id"])
+                            )
+                        )
+                        if account is None:
+                            account = InstagramAccount(
+                                ig_user_id=str(ig["id"]),
+                                username=ig.get("username", ""),
+                                account_type="professional",
+                            )
+                            db.add(account)
+                        account.username = ig.get("username", account.username)
+                        account.encrypted_access_token = encrypted
+                        # Unified Login configuration is expected to use a
+                        # system-user token with expiration set to Never.
+                        account.token_expires_at = None
+                    db.commit()
+                finally:
+                    db.close()
+
+                count = len([x for x in instagram_accounts if x.get("id")])
                 response = HTMLResponse(
-                    "<html><body><h2>Facebook login succeeded, but no Instagram account was found.</h2><p>Check that a Creator or Business Instagram account is linked to a Facebook Page and that the login configuration grants the required Page and Instagram assets.</p></body></html>",
+                    f"<html><body><h2>Instagram accounts connected</h2><p>Connected {count} Instagram professional account(s).</p><p>You can return to Insta Multi Publisher.</p></body></html>",
                     status_code=200,
                     headers=response_headers,
                 )
-        except (httpx.HTTPError, KeyError, ValueError, RuntimeError) as exc:
-            # Do not return tokens, app secrets, or raw provider payloads to the browser.
+        except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
+            # Never expose tokens, app secrets, or raw provider responses.
             response = HTMLResponse(
-                "<html><body><h2>Instagram connection failed</h2><p>Meta token exchange or account lookup failed. Check the Render service logs and Meta permissions, then start a new login.</p></body></html>",
+                "<html><body><h2>Instagram connection failed</h2><p>Meta authorization or account lookup failed. Check the Render service logs and the permissions and Instagram assets selected in the Meta configuration, then start a new login.</p></body></html>",
                 status_code=502,
                 headers=response_headers,
             )
@@ -248,6 +259,6 @@ def config_check():
         "oauth_code_exchange_enabled": bool(settings.meta_app_id and settings.meta_app_secret and settings.meta_redirect_uri and encryption_key_valid),
         "account_listing_enabled": True,
         "publishing_enabled": False,
-        "note": "OAuth code exchange, Page-linked Instagram account discovery, and encrypted Page-token storage are implemented. Publishing is not implemented yet.",
+        "note": "Unified Login code exchange, permission validation, assigned Instagram account discovery, and encrypted system-user token storage are implemented. Publishing is not implemented yet.",
     }
 }

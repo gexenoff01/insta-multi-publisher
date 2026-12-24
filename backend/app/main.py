@@ -16,6 +16,7 @@ from .config import settings
 from .db import Base, engine, SessionLocal
 from .models import InstagramAccount
 from . import models  # noqa: F401
+from .publishing import router as publishing_router
 
 STATE_COOKIE = "insta_oauth_state"
 GRAPH_API_VERSION = "v27.0"
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title=settings.app_name, version="0.3.1", lifespan=lifespan)
 from .review_demo import router as review_demo_router
 app.include_router(review_demo_router)
+app.include_router(publishing_router)
 if settings.allowed_origins:
     app.add_middleware(
         CORSMiddleware,
@@ -289,6 +291,6 @@ def config_check():
         "login_url_enabled": bool(settings.meta_app_id and settings.meta_config_id and settings.meta_redirect_uri),
         "oauth_code_exchange_enabled": bool(settings.meta_app_id and settings.meta_app_secret and settings.meta_redirect_uri and encryption_key_valid),
         "account_listing_enabled": True,
-        "publishing_enabled": False,
-        "note": "Facebook Login for Business OAuth, long-lived user-token exchange, Page-linked Instagram account discovery, and encrypted Page-token storage are implemented. Publishing is not implemented yet.",
+        "publishing_enabled": bool(settings.publish_api_key),
+        "note": "Photo, Reel, and image-carousel publishing endpoints are available behind a server-side test key; production user authentication and media hosting are still required.",
     }

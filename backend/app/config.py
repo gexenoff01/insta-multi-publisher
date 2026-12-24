@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8000"
     meta_app_id: str = ""
     meta_app_secret: str = ""
+    meta_config_id: str = ""
     meta_redirect_uri: str = ""
     token_encryption_key: str = ""
     allowed_origins: str = ""

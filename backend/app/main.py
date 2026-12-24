@@ -274,4 +274,3 @@ def config_check():
         "publishing_enabled": False,
         "note": "Facebook Login for Business OAuth, long-lived user-token exchange, Page-linked Instagram account discovery, and encrypted Page-token storage are implemented. Publishing is not implemented yet.",
     }
-}

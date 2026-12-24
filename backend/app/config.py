@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     meta_redirect_uri: str = ""
     token_encryption_key: str = ""
     allowed_origins: str = ""
+    publish_api_key: str = ""
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 settings = Settings()

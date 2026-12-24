@@ -142,18 +142,25 @@ def auth_callback(
         )
     else:
         try:
-            # Unified Login exchanges the code for a business-integration
-            # system-user token. Do not use the classic /me/accounts Page flow.
+            # Facebook Login for Business OAuth returns a user access token.
+            # Exchange it for a long-lived token before looking up Pages.
             token_data = graph_get("oauth/access_token", {
                 "client_id": settings.meta_app_id,
                 "client_secret": settings.meta_app_secret,
                 "redirect_uri": settings.meta_redirect_uri,
                 "code": code,
             })
-            system_user_token = token_data["access_token"]
+            user_token = token_data["access_token"]
+            long_lived_data = graph_get("oauth/access_token", {
+                "grant_type": "fb_exchange_token",
+                "client_id": settings.meta_app_id,
+                "client_secret": settings.meta_app_secret,
+                "fb_exchange_token": user_token,
+            })
+            user_token = long_lived_data.get("access_token", user_token)
 
             permissions_data = graph_get("me/permissions", {
-                "access_token": system_user_token,
+                "access_token": user_token,
             })
             granted = {
                 item.get("permission")
@@ -164,11 +171,20 @@ def auth_callback(
             if missing_permissions:
                 raise RuntimeError("Required Instagram permissions were not granted")
 
-            accounts_data = graph_get("me/assigned_instagram_accounts", {
-                "fields": "id,username",
-                "access_token": system_user_token,
+            pages_data = graph_get("me/accounts", {
+                "fields": "id,name,access_token,instagram_business_account{id,username}",
+                "access_token": user_token,
             })
-            instagram_accounts = accounts_data.get("data", [])
+            instagram_accounts = []
+            for page in pages_data.get("data", []):
+                ig = page.get("instagram_business_account")
+                page_token = page.get("access_token")
+                if ig and ig.get("id") and page_token:
+                    instagram_accounts.append({
+                        "id": str(ig["id"]),
+                        "username": ig.get("username") or page.get("name", ""),
+                        "access_token": page_token,
+                    })
             if not instagram_accounts:
                 response = HTMLResponse(
                     "<html><body><h2>Login succeeded, but no Instagram accounts were shared.</h2><p>In Meta Business Login configuration, include the required Instagram account as an asset, then try again.</p></body></html>",
@@ -176,7 +192,6 @@ def auth_callback(
                     headers=response_headers,
                 )
             else:
-                encrypted = encrypt_token(system_user_token)
                 db = SessionLocal()
                 try:
                     for ig in instagram_accounts:
@@ -195,10 +210,8 @@ def auth_callback(
                             )
                             db.add(account)
                         account.username = ig.get("username", account.username)
-                        account.encrypted_access_token = encrypted
-                        # Unified Login configuration is expected to use a
-                        # system-user token with expiration set to Never.
-                        account.token_expires_at = None
+                        account.encrypted_access_token = encrypt_token(ig["access_token"])
+                        # Page-token expiry is not assumed; validate on API use.
                     db.commit()
                 finally:
                     db.close()
@@ -259,6 +272,6 @@ def config_check():
         "oauth_code_exchange_enabled": bool(settings.meta_app_id and settings.meta_app_secret and settings.meta_redirect_uri and encryption_key_valid),
         "account_listing_enabled": True,
         "publishing_enabled": False,
-        "note": "Unified Login code exchange, permission validation, assigned Instagram account discovery, and encrypted system-user token storage are implemented. Publishing is not implemented yet.",
+        "note": "Facebook Login for Business OAuth, long-lived user-token exchange, Page-linked Instagram account discovery, and encrypted Page-token storage are implemented. Publishing is not implemented yet.",
     }
 }

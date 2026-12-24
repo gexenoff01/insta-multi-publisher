@@ -18,7 +18,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     yield
 
-app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.2.1", lifespan=lifespan)
 if settings.allowed_origins:
     app.add_middleware(
         CORSMiddleware,
@@ -30,7 +30,7 @@ if settings.allowed_origins:
 
 @app.get("/")
 def root():
-    return {"name": settings.app_name, "status": "running", "version": "0.2.0"}
+    return {"name": settings.app_name, "status": "running", "version": "0.2.1"}
 
 @app.get("/health")
 def health():
@@ -130,4 +130,3 @@ def config_check():
         "publishing_enabled": False,
         "note": "Login redirect and one-time browser state validation are implemented; code exchange, token storage, and publishing are not enabled yet.",
     }
-}
